@@ -104,6 +104,13 @@ Build a single target (e.g. `llm_ncnn_run`):
 cmake --build build --config Release --target llm_ncnn_run
 ```
 
+On macOS, Apple Clang ships without an OpenMP runtime, so install libomp first. CMake picks it up from the Homebrew prefix (`/opt/homebrew/opt/libomp` or `/usr/local/opt/libomp`); for a libomp installed elsewhere, pass `-DOpenMP_ROOT=/path/to/libomp`.
+
+```bash
+brew install libomp
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DNCNN_LLM_ENABLE_VULKAN=OFF
+```
+
 ### 4. Download Models
 
 Download converted ncnn model directories from the mirror:

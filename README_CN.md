@@ -104,6 +104,13 @@ ctest --test-dir build -C Release --output-on-failure
 cmake --build build --config Release --target llm_ncnn_run
 ```
 
+macOS 上 Apple Clang 不带 OpenMP 运行时，需要先安装 libomp。CMake 会在 Homebrew 前缀（`/opt/homebrew/opt/libomp` 或 `/usr/local/opt/libomp`）中自动查找；装在其他位置时传入 `-DOpenMP_ROOT=/path/to/libomp`。
+
+```bash
+brew install libomp
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DNCNN_LLM_ENABLE_VULKAN=OFF
+```
+
 ### 4. 下载模型
 
 从下面的镜像下载已转换的 ncnn 模型目录：

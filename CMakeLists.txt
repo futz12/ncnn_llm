@@ -20,6 +20,16 @@ endif()
 option(NCNN_LLM_ENABLE_VULKAN "Build with ncnn Vulkan support" ON)
 
 # OpenMP
+# Apple Clang ships without an OpenMP runtime; use libomp (`brew install libomp`).
+# When OpenMP_ROOT is not given, look in the Homebrew prefixes.
+if(APPLE AND NOT DEFINED OpenMP_ROOT AND NOT DEFINED ENV{OpenMP_ROOT})
+    foreach(_ncnn_llm_libomp_prefix IN ITEMS /opt/homebrew/opt/libomp /usr/local/opt/libomp)
+        if(EXISTS "${_ncnn_llm_libomp_prefix}/include/omp.h")
+            set(OpenMP_ROOT "${_ncnn_llm_libomp_prefix}")
+            break()
+        endif()
+    endforeach()
+endif()
 find_package(OpenMP REQUIRED)
 
 # NCNN Dependency
