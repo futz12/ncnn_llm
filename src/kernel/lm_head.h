@@ -48,7 +48,16 @@ private:
 
     ncnn::Layer* gemm_layer_ = nullptr;
     ncnn::Mat shared_weight_;
+    // bf16 copy of shared_weight_ for the x86 GEMV, kept only when the fp32 values
+    // are exactly bf16 (ncnn expands bf16 weights to fp32 when loading them)
+    ncnn::Mat shared_weight_bf16_;
     std::shared_ptr<ncnn::Net> fallback_net_ = nullptr;
+
+    // On x86 the M=1 GEMV does not use the Gemm pipeline, whose packed copy of B
+    // is as large as the embedding table, so it is created on first fallback use
+    int ensure_pipeline() const;
+    mutable bool pipeline_created_ = false;
+    ncnn::Option pipeline_opt_;
 };
 
 } // namespace ncnn_llm

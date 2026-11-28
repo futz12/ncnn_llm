@@ -102,29 +102,66 @@ int LlmHead::init_shared(const std::string& proj_out_param_path,
         return ret_load;
     }
 
+    pipeline_opt_ = opt;
+    pipeline_created_ = false;
 #if defined(__riscv)
     // On riscv the bare-layer Gemm only built the fp16s pipeline, but the
     // decoder hidden states arrive as fp32 (extract() deinterleaves), which
     // then falls into the never-built fp32 path and crashes (empty BT_data).
     // Build the pipeline as fp32: LM head is an M=1 bandwidth-bound GEMV,
     // so the fp16 savings do not matter here.
-    ncnn::Option opt_fp32 = opt;
-    opt_fp32.use_fp16_storage = false;
-    opt_fp32.use_fp16_arithmetic = false;
-    opt_fp32.use_fp16_packed = false;
-    int ret_pipe = gemm_layer_->create_pipeline(opt_fp32);
-#else
-    int ret_pipe = gemm_layer_->create_pipeline(opt);
+    pipeline_opt_.use_fp16_storage = false;
+    pipeline_opt_.use_fp16_arithmetic = false;
+    pipeline_opt_.use_fp16_packed = false;
 #endif
+
+#if defined(__x86_64__) || defined(_M_X64)
+    // The M=1 LM head reads the whole table for every token and is bound by memory
+    // bandwidth. A bf16 table loaded by ncnn is held as fp32, so when every value is
+    // exactly bf16 keep a bf16 copy: half the bytes per token, and the GEMV gives the
+    // same logits because the products and the summation order do not change.
+    shared_weight_bf16_.release();
+    if (shared_weight_.elemsize == sizeof(float) && shared_weight_.elempack == 1) {
+        const long long count = (long long)shared_weight_.total();
+        const unsigned int* src = (const unsigned int*)shared_weight_.data;
+        int exact = 1;
+        #pragma omp parallel for num_threads(opt.num_threads) reduction(&& : exact)
+        for (long long i = 0; i < count; i++) {
+            exact = exact && (src[i] & 0xffffu) == 0;
+        }
+        if (exact) {
+            shared_weight_bf16_.create((int)count, 2u, (ncnn::Allocator*)0);
+            if (!shared_weight_bf16_.empty() && (long long)shared_weight_bf16_.total() == count) {
+                unsigned short* dst = (unsigned short*)shared_weight_bf16_.data;
+                #pragma omp parallel for num_threads(opt.num_threads)
+                for (long long i = 0; i < count; i++) {
+                    dst[i] = (unsigned short)(src[i] >> 16);
+                }
+            } else {
+                shared_weight_bf16_.release();
+            }
+        }
+    }
+#else
+    int ret_pipe = ensure_pipeline();
     if (ret_pipe != 0) {
         delete gemm_layer_;
         gemm_layer_ = nullptr;
         return ret_pipe;
     }
+#endif
 
     initialized_ = true;
     is_shared_ = true;
     return 0;
+}
+
+int LlmHead::ensure_pipeline() const {
+    if (pipeline_created_) return 0;
+    if (!gemm_layer_) return -1;
+    int ret = gemm_layer_->create_pipeline(pipeline_opt_);
+    if (ret == 0) pipeline_created_ = true;
+    return ret;
 }
 
 int LlmHead::init_from_file(const std::string& proj_out_param_path,
@@ -157,21 +194,23 @@ ncnn::Mat LlmHead::forward(const ncnn::Mat& hidden_states, const ncnn::Option& o
         const int K = hidden_states.w;
         if (M == 1 && is_shared_ && !shared_weight_.empty() && K == hidden_size_) {
             const int threads = opt.num_threads > 0 ? opt.num_threads : ncnn::get_cpu_count();
-            if (shared_weight_.elemsize == sizeof(unsigned short)) {
+            const ncnn::Mat& bf16_weight = !shared_weight_bf16_.empty() ? shared_weight_bf16_ : shared_weight_;
+            if (bf16_weight.elemsize == sizeof(unsigned short)) {
                 if (hidden_states.elemsize == sizeof(unsigned short)) {
                     ncnn::Mat logits(vocab_size_, 1, 4u, opt.blob_allocator);
                     gemv_bf16_x86((const unsigned short*)hidden_states,
-                                  (const unsigned short*)shared_weight_,
+                                  (const unsigned short*)bf16_weight,
                                   (float*)logits, vocab_size_, hidden_size_, threads);
                     return logits;
                 } else if (hidden_states.elemsize == sizeof(float)) {
                     ncnn::Mat logits(vocab_size_, 1, 4u, opt.blob_allocator);
                     gemv_bf16_fp32_x86((const float*)hidden_states,
-                                       (const unsigned short*)shared_weight_,
+                                       (const unsigned short*)bf16_weight,
                                        (float*)logits, vocab_size_, hidden_size_, threads);
                     return logits;
                 }
-            } else if (shared_weight_.elemsize == sizeof(float) && hidden_states.elemsize == sizeof(float)) {
+            }
+            if (shared_weight_.elemsize == sizeof(float) && hidden_states.elemsize == sizeof(float)) {
                 ncnn::Mat logits(vocab_size_, 1, 4u, opt.blob_allocator);
                 gemv_fp32_x86((const float*)hidden_states, (const float*)shared_weight_, (float*)logits,
                               vocab_size_, hidden_size_, threads);
@@ -182,6 +221,9 @@ ncnn::Mat LlmHead::forward(const ncnn::Mat& hidden_states, const ncnn::Option& o
         ncnn::Mat in_blob = hidden_states;
         if (in_blob.dims == 1) {
             in_blob = in_blob.reshape(in_blob.w, 1);
+        }
+        if (ensure_pipeline() != 0) {
+            return ncnn::Mat();
         }
         std::vector<ncnn::Mat> bottom_blobs = { in_blob };
         std::vector<ncnn::Mat> top_blobs(1);
