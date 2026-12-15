@@ -253,6 +253,14 @@ ncnn_llm_gpt::ncnn_llm_gpt(const std::string& model_path, bool use_vulkan, int n
         bool tied_embeddings = (embed_bin == proj_out_bin);
         bool shared_success = false;
 
+        // NCNN_LLM_VK_HEAD=1: run an untied LM head (separate proj_out weights) on Vulkan.
+        // Tied heads keep the CPU gemv path.
+        const bool vk_head_req = use_vulkan && getenv("NCNN_LLM_VK_HEAD") && atoi(getenv("NCNN_LLM_VK_HEAD")) != 0;
+        const bool vk_head = vk_head_req && !tied_embeddings;
+        if (vk_head_req && tied_embeddings) {
+            printf("[ncnn_llm_gpt] NCNN_LLM_VK_HEAD ignored: tied LM head runs on CPU\n");
+        }
+
         if (tied_embeddings) {
             ncnn::Mat embed_weight;
             for (const auto* layer : embed_net->layers()) {
@@ -278,10 +286,36 @@ ncnn_llm_gpt::ncnn_llm_gpt(const std::string& model_path, bool use_vulkan, int n
 
         if (!shared_success) {
             ncnn::Option lm_opt = embed_net->opt;
+            if (vk_head) {
+                if (vulkan_device >= 0) lm_opt.vulkan_device_index = vulkan_device;
+                lm_opt.use_bf16_storage = true;
+                lm_opt.use_fp16_storage = false;
+                lm_opt.use_fp16_arithmetic = false;
+                lm_opt.use_fp16_packed = false;
+                lm_opt.use_vulkan_compute = true;
+            }
             int ret = lm_head->init_from_file(proj_out_param, proj_out_bin, lm_opt);
             if (ret != 0) {
                 throw std::runtime_error("lm_head init_from_file failed (ret=" +
                                          std::to_string(ret) + "): " + proj_out_param);
+            }
+            if (vk_head) {
+                // Report what the loaded network actually uses (ncnn drops to CPU if no Vulkan device is available).
+                const auto head_net = lm_head->get_net();
+                const bool vk_enabled = head_net && head_net->opt.use_vulkan_compute;
+                int cpu_layers = 0;
+                if (vk_enabled) {
+                    for (const auto* layer : head_net->layers()) {
+                        if (layer && !layer->support_vulkan) cpu_layers++;
+                    }
+                }
+                if (vk_enabled && cpu_layers == 0) {
+                    printf("[ncnn_llm_gpt] LM head runs on Vulkan device %d (NCNN_LLM_VK_HEAD=1)\n", vulkan_device >= 0 ? vulkan_device : 0);
+                } else if (vk_enabled) {
+                    printf("[ncnn_llm_gpt] LM head is not fully Vulkan-enabled (%d layers without Vulkan support run on CPU)\n", cpu_layers);
+                } else {
+                    printf("[ncnn_llm_gpt] NCNN_LLM_VK_HEAD requested but Vulkan is not enabled for the LM head, it runs on CPU\n");
+                }
             }
         }
         proj_out_net = lm_head->get_net();
